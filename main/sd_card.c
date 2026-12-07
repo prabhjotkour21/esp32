@@ -1,8 +1,14 @@
 #include "stdio.h"
+#include <inttypes.h>
 #include "sd_card.h"
+#include "uart.h"
 #include "eeprom.h"
 
 sdmmc_card_t *sd_card = NULL;
+TaskHandle_t receiver_task_handle = NULL;
+size_t sd_buf_a_write_size = 0;
+size_t sd_buf_b_write_size = 0;
+
 
 // Helper Function : SD Card Inititlization Routine
 esp_err_t init_sd_card(void){
@@ -141,3 +147,69 @@ bool config_version_is_erased(const uint8_t *version)
     }
     return true;
 }
+
+
+// Write Log Data to the SD Card
+void vWriteLogDataTask(void *pvParameters)
+{
+    (void)pvParameters;
+    receiver_task_handle = xTaskGetCurrentTaskHandle();
+
+    while (1) {
+        uint32_t notification_value = 0;
+        if (xTaskNotifyWait(0, UINT32_MAX, &notification_value,
+                            portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        else{
+            printf("Received notification value: %" PRIu32 "\n", notification_value);
+        }
+
+        const uint32_t buffer_notifications[] = {
+            SD_LOG_BUF_A_NOTIFICATION,
+            SD_LOG_BUF_B_NOTIFICATION,
+        };
+        uint8_t *const write_buffers[] = {SD_BUF_A, SD_BUF_B};
+        const size_t write_sizes[] = {
+            sd_buf_a_write_size,
+            sd_buf_b_write_size,
+        };
+
+        for (size_t i = 0; i < sizeof(buffer_notifications) /
+                                sizeof(buffer_notifications[0]); i++) {
+            if ((notification_value & buffer_notifications[i]) == 0) {
+                continue;
+            }
+
+            uint8_t *write_buffer = write_buffers[i];
+            size_t write_size = write_sizes[i];
+            if (write_size == 0 || write_size > LOG_BUF_SIZE) {
+                ESP_EARLY_LOGI("", "INVALID LOG BUFFER SIZE.");
+                sd_log_buffer_write_complete(write_buffer);
+                continue;
+            }
+
+            FILE *f = fopen("/sdcard/log_data.bin", "ab");
+            if (f == NULL) {
+                ESP_EARLY_LOGI("", "FAILED TO OPEN LOG FILE FOR WRITING.");
+                sd_log_buffer_write_complete(write_buffer);
+                continue;
+            }
+
+            size_t written = fwrite(write_buffer, 1, write_size, f);
+            fflush(f);
+            fclose(f);
+
+            if (written != write_size) {
+                ESP_EARLY_LOGI("", "FAILED TO WRITE COMPLETE LOG DATA TO FILE.");
+            } else {
+                ESP_EARLY_LOGI("", "LOG DATA WRITTEN TO FILE SUCCESSFULLY.");
+            }
+            sd_log_buffer_write_complete(write_buffer);
+        }
+    }
+}
+
+
+
+

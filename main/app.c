@@ -64,7 +64,7 @@ void app_command_processor_task(void *arg)
             continue;
         }
 
-        if (incoming_packet.length < 28) { // The fixed header cannot be decoded if the frame is shorter.
+        if (incoming_packet.length < P_HEADER_SIZE) { // The fixed header cannot be decoded if the frame is shorter.
             ESP_LOGW(TAG, "Dropping undersized packet (%zu bytes)", incoming_packet.length);
             continue;
         }
@@ -94,6 +94,7 @@ void app_command_processor_task(void *arg)
             uint8_t Source = (uint8_t)strtol((char[]){incoming_packet.data[20], incoming_packet.data[21], '\0'}, NULL, 16);
             uint8_t PacketType = (uint8_t)strtol((char[]){incoming_packet.data[22], incoming_packet.data[23], '\0'}, NULL, 16);
             uint8_t Table_NO = (uint8_t)strtol((char[]){incoming_packet.data[24], incoming_packet.data[25], '\0'}, NULL, 16);
+            uint8_t ACKNACK = (uint8_t)strtol((char[]){incoming_packet.data[30], incoming_packet.data[31], '\0'}, NULL, 16);
             ESP_LOGI(TAG, "Destination: %02X, Source: %02X, Packet Type: %02X, Table NO: %02X", Destination, Source, PacketType, Table_NO); // Log decoded header fields.
 
             if (PacketType == 1) { // Type 1 represents a display request in this protocol.
@@ -105,8 +106,15 @@ void app_command_processor_task(void *arg)
                     .request_id = s_next_request_id++, // Assign a unique local ID, then advance the counter.
                     .version = {0},
                     .table_number = {0},
+                    .ACKNACK = 0,
                 };
 
+                if((ACKNACK == 0x00)||(ACKNACK != 0x01)){
+                    command.ACKNACK = 0x00;
+                }else if(ACKNACK == 0x01){
+                    command.ACKNACK = 0x01;
+                    continue;
+                }
                 snprintf(command.version, sizeof(command.version), // Format the version bytes back into the command's hex-string field.
                          "%02X%02X%02X%02X%02X%02X%02X%02X",
                          received_version[0], received_version[1],
@@ -124,8 +132,46 @@ void app_command_processor_task(void *arg)
                              command.table_number);
                 }
             }
-            else if(PacketType == 7){
+            else if(PacketType == 2){
+                // Handle LOG packet type
 
+                app_command_t log_command = {
+                    .type = APP_COMMAND_LOG_REQUEST,
+                    .packet_type = PacketType,
+                    .request_id = s_next_request_id++,
+                    .version = {0},
+                    .table_number = {0},
+                    .ACKNACK = 0,
+                };
+
+                if((ACKNACK == 0x00)||(ACKNACK != 0x01)){
+                    log_command.ACKNACK = 0x00;
+                }else if(ACKNACK == 0x01)
+                    log_command.ACKNACK = 0x01;
+
+                snprintf(log_command.version, sizeof(log_command.version),
+                         "%02X%02X%02X%02X%02X%02X%02X%02X",
+                         received_version[0], received_version[1],
+                         received_version[2], received_version[3],
+                         received_version[4], received_version[5],
+                         received_version[6], received_version[7]);
+                snprintf(log_command.table_number, sizeof(log_command.table_number),
+                         "%02X", Table_NO);
+
+                if (xQueueSend(s_app_command_queue, &log_command, 0) != pdTRUE) {
+                    ESP_LOGE(TAG, "Could not queue LOG app command");
+                } else {
+                    ESP_LOGI(TAG, "LOG App command queued successfully: req=%lu, table=%s",
+                             (unsigned long)log_command.request_id,
+                             log_command.table_number);
+                }
+            }
+            else if(PacketType == 7){
+                if (incoming_packet.length < P_HEADER_SIZE + 8 + 4) {
+                    ESP_LOGW(TAG, "Dropping undersized timestamp packet (%zu bytes)",
+                             incoming_packet.length);
+                    continue;
+                }
 
                 app_command_t stamp_command = {
                     .type = APP_COMMAND_TIMESTAMP_REQUEST,

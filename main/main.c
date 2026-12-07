@@ -8,6 +8,7 @@
 #include "rtc.h"
 #include "uart.h"
 #include "app.h"
+#include "wifi.h"
 
 
 
@@ -269,9 +270,17 @@ void app_main(void)
     }
 
     //===================[RTC Value Initialize]==============
-    init_rtc();
+    setup();
+    // init_rtc();
 
     start_wifi();
+    esp_err_t hello_err = solarconnect_device_hello_start(
+        s_wifi_events, WIFI_CONNECTED_BIT, s_device_id
+    );
+    if (hello_err != ESP_OK) {
+        ESP_LOGE(TAG, "Could not start device hello: %s",
+                 esp_err_to_name(hello_err));
+    }
     ESP_ERROR_CHECK(start_provisioning_server());
 
     setTimeZone();
@@ -281,22 +290,21 @@ void app_main(void)
     esp_intr_dump(stdout);
 
     if (xTaskCreate(time_sync_task, "time_sync", 4096, NULL, 5, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "Could not start time sync task");
+        ESP_LOGE(TAG, "Could not start time sync task(Time Sync)");
     }
 
     if (xTaskCreate(app_command_processor_task, "app_command",
                     4096, NULL, 5, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "Could not start app command processor task");
+        ESP_LOGE(TAG, "Could not start app command processor task(App Command)");
         return;
     }
 
     if (xTaskCreate(tcp_client_task, "tcp_client",
-                    4096, NULL, 5, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "Could not start TCP client task");
+                    8192, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Could not start TCP client task(TCP Client)");
     }
 
-    // if (xTaskCreate(Process_data, "process_data",
-    //                 8192, NULL, 5, NULL) != pdPASS) {
-    //     ESP_LOGE(TAG, "Could not start packet processing task");
-    // }
+    if (xTaskCreate(vWriteLogDataTask, "write_log_data", 4096, NULL, 6, &receiver_task_handle) != pdPASS) {
+        ESP_LOGE(TAG, "Could not start write log data task(LOG SD)");
+    }
 }

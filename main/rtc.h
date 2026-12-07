@@ -4,6 +4,7 @@
 
 #include "esp_err.h"
 
+void setup();
 void init_rtc(void);
 void setTimeZone(void);
 esp_err_t sync_time_over_internet(void);

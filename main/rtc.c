@@ -80,3 +80,30 @@ esp_err_t set_system_time_from_timestamp(uint32_t timestamp){
     }
     return ESP_OK;
 }
+
+
+void setup() {
+    // 1. Unix timestamp (e.g., Oct 1, 2026, 11:51:00 UTC)
+    time_t epoch_timestamp = 1790855460; 
+    
+    // 2. Set the internal system clock
+    struct timeval tv = { .tv_sec = epoch_timestamp, .tv_usec = 0 };
+    settimeofday(&tv, NULL);
+
+    // 3. Set Timezone to IST (UTC +5:30)
+    setenv("TZ", "IST-5:30", 1);
+    tzset();
+
+    // 4. Retrieve and print formatted local IST time
+    time_t now;
+    time(&now);
+
+    struct tm timeinfo;
+    localtime_r(&now, &timeinfo);
+
+    char time_str[64];
+    // Formats output like: Thu Oct 1 17:21:00 2026
+    strftime(time_str, sizeof(time_str), "%a %b %d %H:%M:%S %Y", &timeinfo);
+    
+    printf("India Local Time (IST): %s\n", time_str);
+}

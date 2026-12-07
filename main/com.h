@@ -52,7 +52,7 @@
 #define P_DATA_SIZE             5U
 #define P_DATA_START            6U
 #define CS_BYTES_COUNT          3U
-#define P_HEADER_SIZE			28U
+#define P_HEADER_SIZE			30U
 
 #define GET_PACKET_SIZE(x)		((u32)((x)+(u32)(((x)+6U)/7U)))
 
@@ -183,7 +183,7 @@ bool queue_server_packet(const uint8_t *data, size_t length);
 #define TCP_MAX_PACKET_RETRIES 5
 #define MDNS_QUERY_TIMEOUT_MS 3000
 
-#define SERVER_PACKET_MAX_SIZE 512
+#define SERVER_PACKET_MAX_SIZE 1024
 #define SERVER_PACKET_QUEUE_LENGTH 5
 #define APP_COMMAND_QUEUE_LENGTH 5
 #define DEVICE_ID "ESP32_0001"
@@ -195,13 +195,15 @@ typedef struct {
 
 typedef enum {
     APP_COMMAND_DISPLAY_REQUEST,
-	APP_COMMAND_TIMESTAMP_REQUEST
+	APP_COMMAND_TIMESTAMP_REQUEST,
+	APP_COMMAND_LOG_REQUEST
 } app_command_type_t;
 
 typedef struct {
     app_command_type_t type;
     uint32_t request_id;
 	uint8_t packet_type;
+	uint8_t ACKNACK;
     char version[17];
     char table_number[3];
 	uint32_t timestamp;
@@ -224,6 +226,9 @@ extern bool Send_Data_APP;
 #define Display_Packet_TYPE        1
 #define LOG_Packet_TYPE            2
 #define Timestamp_Packet_TYPE      7
+
+#define LOG_BUF_SIZE               2048
+#define LOG_IDLE_TIMEOUT_MS        1000
 
 #endif
 
