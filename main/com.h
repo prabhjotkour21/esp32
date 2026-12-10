@@ -196,7 +196,8 @@ typedef struct {
 typedef enum {
     APP_COMMAND_DISPLAY_REQUEST,
 	APP_COMMAND_TIMESTAMP_REQUEST,
-	APP_COMMAND_LOG_REQUEST
+	APP_COMMAND_LOG_REQUEST,
+	APP_COMMAND_FIRMWARE_REQUEST
 } app_command_type_t;
 
 typedef struct {
@@ -225,9 +226,11 @@ extern bool Send_Data_APP;
 #define INVALID_PACKET             0
 #define Display_Packet_TYPE        1
 #define LOG_Packet_TYPE            2
+#define Firmware_Packet_TYPE	   3
 #define Timestamp_Packet_TYPE      7
 
 #define LOG_BUF_SIZE               2048
+#define FIRM_BUF_SIZE			   1024
 #define LOG_IDLE_TIMEOUT_MS        1000
 
 #endif

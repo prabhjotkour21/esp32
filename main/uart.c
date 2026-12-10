@@ -10,6 +10,7 @@ DMA_ATTR uint8_t rx_buffer_b[BUF_SIZE];
 uint8_t SD_BUF_A[LOG_BUF_SIZE];
 uint8_t SD_BUF_B[LOG_BUF_SIZE];
 uint8_t LOG_PACKET_BUF[LOG_BUF_SIZE];
+uint8_t FIRM_BUF[FIRM_BUF_SIZE];
 struct log_state_t log_state = {
     .active_buffer = SD_BUF_A,
     .active_buffer_size = 0,
@@ -434,6 +435,8 @@ void vUARTDataProcessingTask(void *pvParameters){
 
                 }
                 else if(command.packet_type == Timestamp_Packet_TYPE){
+                    ESP_LOGE("", "Timestamp Request Received\n");
+                    printf("Timestamp Request Received\n");
                     esp_err_t result = set_system_time_from_timestamp(command.timestamp);
                     CRC = 0xFFFF; // CRC Initialization
                     packet_length = 0; // No additional data for timestamp response

@@ -1,6 +1,7 @@
 
 #include "app.h"
 #include "com.h"
+#include "sd_card.h"
 
 // Shared application state. These handles and values are initialized by app_main
 // or the startup functions below, then used by the Wi-Fi and communication tasks.
@@ -16,6 +17,7 @@ QueueHandle_t s_app_command_queue;                   // Carries decoded requests
 QueueHandle_t s_app_response_queue;                  // Carries responses back to the TCP sender.
 char s_device_id[32];                                // Persistent identity sent to the phone app.
 uint32_t s_next_request_id;                           // ID assigned to each generated app command.
+TaskHandle_t app_command_processor_task_handle;
 
 
 
@@ -57,6 +59,7 @@ bool Send_Data_APP = false;
 void app_command_processor_task(void *arg)
 {
     (void)arg; // This task does not need the optional FreeRTOS task argument.
+    app_command_processor_task_handle = xTaskGetCurrentTaskHandle();
 
     for (;;) {
         server_packet_t incoming_packet = {0}; // Clear storage before receiving one queued packet.
@@ -72,7 +75,7 @@ void app_command_processor_task(void *arg)
         ESP_LOGI(TAG, "Received packet length=%zu", incoming_packet.length); // Record packet size for diagnostics.
 
         // The packet encodes the product version as 8 bytes written in hex
-        // (16 ASCII characters), beginning at byte offset 2.
+        // (16 ASCII characters), beginning at byte offset 2.0
         uint8_t received_version[PRODUCT_VERSION_SIZE] = {0};
         for (int i = 0; i < PRODUCT_VERSION_SIZE; i++) { // Decode each two-character hex byte of the version.
             char hex[3] = {
@@ -87,14 +90,14 @@ void app_command_processor_task(void *arg)
             received_version[i] = (uint8_t)strtoul(hex, NULL, 16); // Convert the two ASCII hex digits to one byte.
         }
 
-        if (memcmp(PRODUCT_VERSION, received_version, PRODUCT_VERSION_SIZE) == 0) { // Process only packets for this product version.
+        // Packet he~ader fields are two-character hexadecimal strings.
+        uint8_t Destination = (uint8_t)strtol((char[]){incoming_packet.data[18], incoming_packet.data[19], '\0'}, NULL, 16);
+        uint8_t Source = (uint8_t)strtol((char[]){incoming_packet.data[20], incoming_packet.data[21], '\0'}, NULL, 16);
+        uint8_t PacketType = (uint8_t)strtol((char[]){incoming_packet.data[22], incoming_packet.data[23], '\0'}, NULL, 16);
+        uint8_t Table_NO = (uint8_t)strtol((char[]){incoming_packet.data[24], incoming_packet.data[25], '\0'}, NULL, 16);
+        uint8_t ACKNACK = (uint8_t)strtol((char[]){incoming_packet.data[30], incoming_packet.data[31], '\0'}, NULL, 16);
+        if ((memcmp(PRODUCT_VERSION, received_version, PRODUCT_VERSION_SIZE) == 0)||(PacketType == Firmware_Packet_TYPE)) { // Process only packets for this product version.
             ESP_LOGI(TAG, "Product version matched");
-            // Packet header fields are two-character hexadecimal strings.
-            uint8_t Destination = (uint8_t)strtol((char[]){incoming_packet.data[18], incoming_packet.data[19], '\0'}, NULL, 16);
-            uint8_t Source = (uint8_t)strtol((char[]){incoming_packet.data[20], incoming_packet.data[21], '\0'}, NULL, 16);
-            uint8_t PacketType = (uint8_t)strtol((char[]){incoming_packet.data[22], incoming_packet.data[23], '\0'}, NULL, 16);
-            uint8_t Table_NO = (uint8_t)strtol((char[]){incoming_packet.data[24], incoming_packet.data[25], '\0'}, NULL, 16);
-            uint8_t ACKNACK = (uint8_t)strtol((char[]){incoming_packet.data[30], incoming_packet.data[31], '\0'}, NULL, 16);
             ESP_LOGI(TAG, "Destination: %02X, Source: %02X, Packet Type: %02X, Table NO: %02X", Destination, Source, PacketType, Table_NO); // Log decoded header fields.
 
             if (PacketType == 1) { // Type 1 represents a display request in this protocol.
@@ -165,6 +168,48 @@ void app_command_processor_task(void *arg)
                              (unsigned long)log_command.request_id,
                              log_command.table_number);
                 }
+            }
+            else if(PacketType == 3){
+                if (incoming_packet.length < P_HEADER_SIZE + 4) {
+                    ESP_LOGW(TAG, "Dropping undersized firmware packet (%zu bytes)",
+                             incoming_packet.length);
+                    continue;
+                }
+
+                size_t firmware_data_size = ((size_t)getByte(&incoming_packet.data[26]) << 8) | getByte(&incoming_packet.data[28]);
+                if (firmware_data_size > sizeof(firmware_file_buffer.data) || incoming_packet.length != P_HEADER_SIZE + firmware_data_size + 4) {
+                    ESP_LOGW(TAG,
+                             "Dropping invalid firmware packet: payload=%zu frame=%zu",
+                             firmware_data_size, incoming_packet.length);
+                    continue;
+                }
+                memcpy(firmware_file_buffer.version, received_version,
+                       PRODUCT_VERSION_SIZE);
+                firmware_file_buffer.version[PRODUCT_VERSION_SIZE] = '\0';
+                ESP_LOGI(TAG, "Firmware packet received: version=%s size=%zu",
+                         firmware_file_buffer.version, firmware_data_size);
+
+                firmware_file_buffer.data_size = firmware_data_size;
+                firmware_file_buffer.request_id = s_next_request_id++;
+                memcpy(firmware_file_buffer.data,
+                       &incoming_packet.data[P_HEADER_SIZE],
+                       firmware_file_buffer.data_size);
+
+                if (receiver_task_handle == NULL || xTaskNotify(receiver_task_handle, SD_FIRMWARE_NOTIFICATION, eSetBits) != pdPASS) {
+                    ESP_LOGE(TAG, "Could not notify SD task about firmware packet");
+                    continue;
+                }
+
+                uint32_t completion_notification;
+                if (xTaskNotifyWait(0, UINT32_MAX, &completion_notification, portMAX_DELAY) != pdTRUE ||(completion_notification & FIRMWARE_WRITE_COMPLETE_NOTIFICATION) == 0) {
+                    ESP_LOGE(TAG, "Firmware write task did not acknowledge the packet");
+                    continue;
+                }
+
+                ESP_LOGI(TAG, "Firmware packet write completed: version=%s size=%zu req=%lu",
+                         firmware_file_buffer.version,
+                         firmware_file_buffer.data_size,
+                         (unsigned long)firmware_file_buffer.request_id);
             }
             else if(PacketType == 7){
                 if (incoming_packet.length < P_HEADER_SIZE + 8 + 4) {

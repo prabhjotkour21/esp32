@@ -28,6 +28,7 @@ extern QueueHandle_t s_app_command_queue;
 extern QueueHandle_t s_app_response_queue;
 extern char s_device_id[32];
 extern uint32_t s_next_request_id;
+extern TaskHandle_t app_command_processor_task_handle;
 
 
 
