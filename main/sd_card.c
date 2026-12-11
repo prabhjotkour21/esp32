@@ -19,6 +19,7 @@ uint32_t Boundary = 0;
 uint16_t FILE_NUMBER = 0;
 uint32_t COUNT = 0;
 
+static bool firmware_transfer_started = false;
 
 static const char *TAG = "sd_card";
 
@@ -388,6 +389,8 @@ esp_err_t WriteFirmwareFileToSDCard(void)
     }
 
     if (firmware_file_buffer.data_size == 0) {
+        firmware_transfer_started = false;
+
         FILE *f = fopen(file_path, "rb");
         if (f == NULL) {
             ESP_LOGE(TAG, "Cannot complete firmware transfer; file does not exist: %s",
@@ -404,7 +407,7 @@ esp_err_t WriteFirmwareFileToSDCard(void)
         return ESP_OK;
     }
 
-    FILE *f = fopen(file_path, "ab");
+    FILE *f = fopen(file_path, firmware_transfer_started ? "ab" : "wb");
     if (f == NULL) {
         ESP_LOGE(TAG, "Failed to open firmware file: %s", file_path);
         return ESP_FAIL;
@@ -421,7 +424,8 @@ esp_err_t WriteFirmwareFileToSDCard(void)
         return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "Appended %zu firmware bytes to %s",
+    firmware_transfer_started = true;
+    ESP_LOGI(TAG, "Wrote %zu firmware bytes to %s",
              written, file_path);
     return ESP_OK;
 }
