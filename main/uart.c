@@ -25,6 +25,21 @@ struct log_state_t log_state = {
 volatile int active_buffer_idx = 0;
 uint32_t last_received_size = 0;
 
+static bool validate_log_packet_crc(const uint8_t *packet, size_t packet_size)
+{
+    if (packet == NULL || packet_size < 9 || packet[0] != START_CHARACTER) {
+        return false;
+    }
+
+    struct COMM log_comm = {0};
+
+    for (size_t i = 0; i < packet_size; i++) {
+        Receiver1(&log_comm, packet[i]);
+    }
+
+    return log_comm.RX_DATA_RECEIVED && !log_comm.RX_COMM_ERR;
+}
+
 //==============[UART GDMA INTERRUPT & TASK]==============
 bool IRAM_ATTR rx_complete_callback(uhci_controller_handle_t handle, const uhci_rx_event_data_t *event, void *user_ctx){
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
@@ -155,6 +170,12 @@ void vUARTDataProcessingTask(void *pvParameters){
     static bool Log_Packet_Flag = false;
     static size_t log_download_offset = 0;
     static size_t log_last_chunk_size = 0;
+    static uint8_t display_data[MAX_COMM_BUF];
+    static uint8_t display_index_positions[MAX_IDinPACKET];
+    static size_t display_data_length = 0;
+    static size_t display_total_length = 0;
+    static uint8_t display_index_count = 0;
+    static bool display_data_valid = false;
 
     if (xSemaphoreTake(sd_buf_a_free_sem, portMAX_DELAY) != pdTRUE) {
         ESP_LOGE(UART_TAG, "Failed to acquire initial SD log buffer");
@@ -271,6 +292,14 @@ void vUARTDataProcessingTask(void *pvParameters){
                         vTaskDelay(pdMS_TO_TICKS(1)); 
                         continue;
                     }
+                    display_data_length = packet_length;
+                    display_total_length = total_length;
+                    display_index_count = sIOT_COMM.RX_DATA_INDEX_COUNTS;
+                    memcpy(display_data, sIOT_COMM.RX_DATA, display_data_length);
+                    memcpy(display_index_positions,
+                           sIOT_COMM.RX_DATA_INDEX_POSITIONS,
+                           display_index_count);
+                    display_data_valid = true;
                     // else{
                     //     printf("Total Length Of Packet: %d\n", total_length);
                     // }
@@ -284,6 +313,19 @@ void vUARTDataProcessingTask(void *pvParameters){
                     sIOT_COMM.RX_COMM_ERR = false;
                 }
                 else{
+                    if (!validate_log_packet_crc(accumulated_packet, packet_length)) {
+                        ESP_LOGW(UART_TAG, "Log packet CRC validation failed; dropping packet");
+                        if (accumulated_length > packet_length) {
+                            memmove(accumulated_packet,
+                                    accumulated_packet + packet_length,
+                                    accumulated_length - packet_length);
+                        }
+                        accumulated_length -= packet_length;
+                        Log_Packet_Flag = false;
+                        vTaskDelay(pdMS_TO_TICKS(1));
+                        continue;
+                    }
+
                     // Add timestamp to the log packet and Packet Count
                     time_t current_time = time(NULL);
                     log_state.TimeStamp = (uint32_t)current_time;
@@ -334,7 +376,12 @@ void vUARTDataProcessingTask(void *pvParameters){
                         log_state.last_received_time = esp_timer_get_time();
                     }
                     printf("Log Packet Received\n");
-                    accumulated_length = 0;
+                    if (accumulated_length > packet_length) {
+                        memmove(accumulated_packet,
+                                accumulated_packet + packet_length,
+                                accumulated_length - packet_length);
+                    }
+                    accumulated_length -= packet_length;
                     Log_Packet_Flag = false;
                 }
             }
@@ -347,6 +394,11 @@ void vUARTDataProcessingTask(void *pvParameters){
                 //        command.table_number,
                 //        command.version);
                 if(command.packet_type == Display_Packet_TYPE){
+                    if (!display_data_valid) {
+                        ESP_LOGW(UART_TAG, "Cannot answer display request: no valid display data");
+                        continue;
+                    }
+
                     memset(ACT, 0x00, 256);
                     // Start Characters (2 bytes)
                     ACT[0] = APP_START_CHARACTER; 
@@ -360,25 +412,26 @@ void vUARTDataProcessingTask(void *pvParameters){
                     putByte(&ACT[22], (uint8_t)Display_Packet_TYPE); // Packet Type
                     putByte(&ACT[24], (uint8_t)Display_Packet_TYPE); // Table Number
                     const uint16_t display_payload_length =
-                        (uint16_t)((packet_length * 2) + sIOT_COMM.RX_DATA_INDEX_COUNTS + 2);
+                        (uint16_t)((display_data_length * 2) + display_index_count + 2);
                     putByte(&ACT[26], (uint8_t)(display_payload_length >> 8)); // Length high byte
                     putByte(&ACT[28], (uint8_t)(display_payload_length & 0xFF)); // Length low byte
                     bool layout_valid = true;
-                    for(size_t i = P_HEADER_SIZE, j = 0, k = 0, cnt = 0; i < total_length; ){
-                        if(k < sIOT_COMM.RX_DATA_INDEX_COUNTS &&
-                        i == (sIOT_COMM.RX_DATA_INDEX_POSITIONS[k] + P_HEADER_SIZE + cnt + j)){
+                    for(size_t i = P_HEADER_SIZE, j = 0, k = 0, cnt = 0;
+                        i < display_total_length; ){
+                        if(k < display_index_count &&
+                        i == (display_index_positions[k] + P_HEADER_SIZE + cnt + j)){
                             ACT[i] = '$';
                             cnt++;
                             k++;
                             i++;
                         }
                         else{
-                            if (j >= packet_length || i + 1 >= total_length) {
+                            if (j >= display_data_length || i + 1 >= display_total_length) {
                                 esp_rom_printf("Invalid encoded packet layout\n");
                                 layout_valid = false;
                                 break;
                             }
-                            putByte(&ACT[i], sIOT_COMM.RX_DATA[j]);
+                            putByte(&ACT[i], display_data[j]);
                             i+=2;
                             j++;
                         }
@@ -389,21 +442,21 @@ void vUARTDataProcessingTask(void *pvParameters){
                         vTaskDelay(pdMS_TO_TICKS(1)); 
                         continue;
                     }
-                    putByte(&ACT[total_length], (uint8_t)(VALID_PACKET)); // Valid Packet Flag
+                    putByte(&ACT[display_total_length], (uint8_t)(VALID_PACKET)); // Valid Packet Flag
 
                     CRC = 0xFFFF; // CRC Initialization
-                    for (size_t i = 0; i < ((packet_length * 2) + P_HEADER_SIZE + sIOT_COMM.RX_DATA_INDEX_COUNTS + 2); i++) {
+                    for (size_t i = 0; i < display_total_length + 2; i++) {
                         // printf("0x%02X\n",ACT[i]);
                         CRC = FIND_CRC(CRC, ACT[i]);
                     }
                     memset(TXB, 0x00, 256);
-                    memcpy(TXB, ACT, total_length+2);
-                    putByte(&TXB[(total_length)+2], (uint8_t)(CRC >> 8) & 0xFF);
-                    putByte(&TXB[(total_length)+4], (uint8_t)(CRC >> 0) & 0xFF);
-                    esp_rom_printf("CRC : [0x%02X], Length = %d\n", CRC, total_length);
+                    memcpy(TXB, ACT, display_total_length + 2);
+                    putByte(&TXB[display_total_length + 2], (uint8_t)(CRC >> 8) & 0xFF);
+                    putByte(&TXB[display_total_length + 4], (uint8_t)(CRC >> 0) & 0xFF);
+                    esp_rom_printf("CRC : [0x%02X], Length = %d\n", CRC, display_total_length);
 
                     server_packet_t send_packet = {0};
-                    send_packet.length = (total_length + 6);
+                    send_packet.length = (display_total_length + 6);
                     if (send_packet.length > sizeof(send_packet.data)) {
                         esp_rom_printf("Response packet too large: %u bytes\n", (unsigned)send_packet.length);
                         vTaskDelay(pdMS_TO_TICKS(1)); 

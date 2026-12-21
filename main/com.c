@@ -460,7 +460,17 @@ void Receiver1(struct COMM *S, u32 RXDATA) {
 	} else if (PACKET_I < (*S).RX_PACKET_SIZE) {
 		u32 J = 0;
 		PACKET_I = ((*S).RX_DATA_STEP);
+		if ((PACKET_I & 0x7F) >= sizeof((*S).RX_DATA)) {
+			(*S).RX_COMM_ERR = 1;
+			(*S).RX_STEP = 0;
+			return;
+		}
 		if (!(RXDATA & 1)) {
+			if ((*S).RX_DATA_INDEX_COUNTS >= MAX_IDinPACKET) {
+				(*S).RX_COMM_ERR = 1;
+				(*S).RX_STEP = 0;
+				return;
+			}
 			J = (*S).RX_DATA_INDEX_COUNTS++;
 			(*S).RX_DATA_INDEX_POSITIONS[J] = (PACKET_I & 0x7F);
 			// printf("Packet_I : %ld\n", PACKET_I);
