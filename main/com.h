@@ -225,7 +225,7 @@ extern bool Send_Data_APP;
 #define VALID_PACKET               1
 #define INVALID_PACKET             0
 #define Display_Packet_TYPE        1
-#define LOG_Packet_TYPE            2
+#define LOG_Packet_TYPE            13 // 13 for writing log data to sd card
 #define Firmware_Packet_TYPE	   3
 #define Timestamp_Packet_TYPE      7
 

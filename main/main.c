@@ -285,6 +285,12 @@ void app_main(void)
 
     setTimeZone();
 
+    if (xTaskCreate(vWriteLogDataTask, "write_log_data", 4096, NULL, 6,
+                    &receiver_task_handle) != pdPASS) {
+        ESP_LOGE(TAG, "Could not start write log data task(LOG SD)");
+        return;
+    }
+
     init_uart_gdma();
 
     esp_intr_dump(stdout);
@@ -304,7 +310,4 @@ void app_main(void)
         ESP_LOGE(TAG, "Could not start TCP client task(TCP Client)");
     }
 
-    if (xTaskCreate(vWriteLogDataTask, "write_log_data", 4096, NULL, 6, &receiver_task_handle) != pdPASS) {
-        ESP_LOGE(TAG, "Could not start write log data task(LOG SD)");
-    }
 }

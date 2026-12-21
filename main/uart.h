@@ -14,7 +14,7 @@
 #define UART_PORT        UART_NUM_1
 #define RX_PIN           5
 #define TX_PIN           4
-#define BUF_SIZE         (128)
+#define BUF_SIZE         (256)
 
 
 //==============[UART GDMA Variables]==============
@@ -24,8 +24,6 @@ extern uint8_t rx_buffer_a[BUF_SIZE];
 extern uint8_t rx_buffer_b[BUF_SIZE];
 extern volatile int active_buffer_idx;
 extern uint32_t last_received_size;
-
-#define LOG_FILE_PATH "/sdcard/log_data.bin"
 
 struct log_state_t {
     uint8_t *active_buffer;

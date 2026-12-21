@@ -486,16 +486,22 @@ void vUARTDataProcessingTask(void *pvParameters){
                         printf("Failed to queue timestamp response packet\n");
                     }
                 }
-                else if(command.packet_type == LOG_Packet_TYPE){
+                else if(command.packet_type == APP_COMMAND_LOG_REQUEST){
                         size_t requested_offset = log_download_offset;
                         if (command.ACKNACK == 0x01) {
                             requested_offset += log_last_chunk_size;
                         }
 
-                        FILE *log_file = fopen(LOG_FILE_PATH, "rb");
+                        char log_file_path[40];
+                        if (sd_log_get_current_file_path(log_file_path,
+                                                         sizeof(log_file_path)) != ESP_OK) {
+                            ESP_LOGE(UART_TAG, "Failed to build current log file path");
+                            continue;
+                        }
+                        FILE *log_file = fopen(log_file_path, "rb");
                         if (log_file == NULL) {
                             ESP_LOGE(UART_TAG, "Failed to open log file for reading: %s",
-                                     LOG_FILE_PATH);
+                                     log_file_path);
                             continue;
                         }
                         if (fseek(log_file, 0, SEEK_END) != 0) {
@@ -611,7 +617,7 @@ void init_uart_gdma(void){
         .source_clk = UART_SCLK_DEFAULT,
     };
     ESP_ERROR_CHECK(uart_param_config(UART_PORT, &uart_cfg));
-    ESP_ERROR_CHECK(uart_set_rx_timeout(UART_PORT, 20));
+    ESP_ERROR_CHECK(uart_set_rx_timeout(UART_PORT, 100));
     ESP_ERROR_CHECK(uart_set_pin(UART_PORT, TX_PIN, RX_PIN, -1, -1));
 
     // Create Synchronization Primitives for UART Pipeline
