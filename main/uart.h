@@ -19,7 +19,6 @@
 
 //==============[UART GDMA Variables]==============
 extern uhci_controller_handle_t uhci_ctrl;
-extern SemaphoreHandle_t xBufferSem;
 extern uint8_t rx_buffer_a[BUF_SIZE];
 extern uint8_t rx_buffer_b[BUF_SIZE];
 extern volatile int active_buffer_idx;

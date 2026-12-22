@@ -4,7 +4,7 @@
 
 static const char *UART_TAG = "uart_gdma";
 uhci_controller_handle_t uhci_ctrl;
-SemaphoreHandle_t xBufferSem = NULL;
+TaskHandle_t uart_data_task_handle = NULL;
 DMA_ATTR uint8_t rx_buffer_a[BUF_SIZE];
 DMA_ATTR uint8_t rx_buffer_b[BUF_SIZE];
 uint8_t SD_BUF_A[LOG_BUF_SIZE];
@@ -40,6 +40,62 @@ static bool validate_log_packet_crc(const uint8_t *packet, size_t packet_size)
     return log_comm.RX_DATA_RECEIVED && !log_comm.RX_COMM_ERR;
 }
 
+static bool queue_log_nack_response(const app_command_t *command)
+{
+    if (command == NULL || s_app_response_queue == NULL) {
+        return false;
+    }
+
+    app_response_t response = {
+        .request_id = command->request_id,
+        .success = false,
+    };
+    server_packet_t *packet = &response.packet;
+    const uint8_t nack = INVALID_PACKET;
+    const size_t header_size = 32;
+    const size_t payload_size = 1;
+    const size_t encoded_payload_size = payload_size * 2;
+    const size_t crc_size = 4;
+    const size_t response_size = header_size + encoded_payload_size + crc_size;
+
+    if (response_size > sizeof(packet->data)) {
+        return false;
+    }
+
+    packet->data[0] = APP_START_CHARACTER;
+    packet->data[1] = APP_START_CHARACTER;
+    for (size_t i = 0, j = 2; i < PRODUCT_VERSION_SIZE; i++, j += 2) {
+        putByte(&packet->data[j], PRODUCT_VERSION[i]);
+    }
+    putByte(&packet->data[18], APP);
+    putByte(&packet->data[20], ESP32);
+    putByte(&packet->data[22], command->packet_type);
+    putByte(&packet->data[24], (uint8_t)(command->log_file_number >> 8));
+    putByte(&packet->data[26], (uint8_t)command->log_file_number);
+    putByte(&packet->data[28], (uint8_t)(payload_size >> 8));
+    putByte(&packet->data[30], (uint8_t)payload_size);
+    putByte(&packet->data[header_size], nack);
+
+    uint16_t crc = 0xFFFF;
+    for (size_t i = 0; i < header_size + encoded_payload_size; i++) {
+        crc = FIND_CRC(crc, packet->data[i]);
+    }
+    putByte(&packet->data[header_size + encoded_payload_size], (uint8_t)(crc >> 8));
+    putByte(&packet->data[header_size + encoded_payload_size + 2], (uint8_t)crc);
+    packet->length = response_size;
+
+    return xQueueSend(s_app_response_queue, &response, 0) == pdTRUE;
+}
+
+static void reject_log_request(const app_command_t *command, const char *reason)
+{
+    ESP_LOGE(UART_TAG, "%s; sending log NACK for file %u",
+             reason, (unsigned)command->log_file_number);
+    if (!queue_log_nack_response(command)) {
+        ESP_LOGE(UART_TAG, "Failed to queue log NACK response");
+    }
+}
+
 //==============[UART GDMA INTERRUPT & TASK]==============
 bool IRAM_ATTR rx_complete_callback(uhci_controller_handle_t handle, const uhci_rx_event_data_t *event, void *user_ctx){
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
@@ -48,8 +104,9 @@ bool IRAM_ATTR rx_complete_callback(uhci_controller_handle_t handle, const uhci_
         last_received_size = event->recv_size;
         active_buffer_idx = (active_buffer_idx == 0) ? 1 : 0;
         ESP_EARLY_LOGI("ISR", "size=%lu, total=%d", event->recv_size, event->flags.totally_received);
-        if(xBufferSem != NULL){
-            xSemaphoreGiveFromISR(xBufferSem, &xHigherPriorityTaskWoken);
+        if (uart_data_task_handle != NULL) {
+            xTaskNotifyFromISR(uart_data_task_handle, UART_RX_NOTIFICATION,
+                               eSetBits, &xHigherPriorityTaskWoken);
         }
     }
     return (xHigherPriorityTaskWoken == pdTRUE);
@@ -163,19 +220,22 @@ void vUARTDataProcessingTask(void *pvParameters){
 
     static uint8_t accumulated_packet[BUF_SIZE];
     static size_t accumulated_length = 0;
-    static int64_t start = 0;
     static int64_t elapsed_us = 0;
     static size_t packet_length = 0;
     static u16 CRC = 0;
     static bool Log_Packet_Flag = false;
     static size_t log_download_offset = 0;
     static size_t log_last_chunk_size = 0;
+    static uint16_t log_download_file_number = 0;
+    static bool log_download_file_selected = false;
     static uint8_t display_data[MAX_COMM_BUF];
     static uint8_t display_index_positions[MAX_IDinPACKET];
     static size_t display_data_length = 0;
     static size_t display_total_length = 0;
     static uint8_t display_index_count = 0;
     static bool display_data_valid = false;
+
+    uart_data_task_handle = xTaskGetCurrentTaskHandle();
 
     if (xSemaphoreTake(sd_buf_a_free_sem, portMAX_DELAY) != pdTRUE) {
         ESP_LOGE(UART_TAG, "Failed to acquire initial SD log buffer");
@@ -184,9 +244,18 @@ void vUARTDataProcessingTask(void *pvParameters){
     }
 
     while (1){
-        if(xSemaphoreTake(xBufferSem, get_log_buffer_wait_ticks()) == pdTRUE){
+        uint32_t notification_value = 0;
+        if (uxQueueMessagesWaiting(s_app_command_queue) == 0 &&
+            xTaskNotifyWait(0,
+                            UART_RX_NOTIFICATION | UART_COMMAND_NOTIFICATION,
+                            &notification_value,
+                            get_log_buffer_wait_ticks()) != pdTRUE) {
             flush_sd_log_buffer_after_timeout();
-            int64_t start = esp_timer_get_time();
+            continue;
+        }
+
+        if ((notification_value & UART_RX_NOTIFICATION) != 0) {
+            flush_sd_log_buffer_after_timeout();
             
             uint8_t *p_filled_buffer = (active_buffer_idx == 0) ? &rx_buffer_b[0] : &rx_buffer_a[0];
             uint8_t *p_next_buffer   = (active_buffer_idx == 0) ? &rx_buffer_a[0] : &rx_buffer_b[0];
@@ -385,9 +454,16 @@ void vUARTDataProcessingTask(void *pvParameters){
                     Log_Packet_Flag = false;
                 }
             }
+        }
+
+        if (notification_value & UART_COMMAND_NOTIFICATION ||
+            uxQueueMessagesWaiting(s_app_command_queue) > 0) {
             app_command_t command = {0};
 
             if (xQueueReceive(s_app_command_queue, &command, 0) == pdTRUE) {
+                int64_t command_start = esp_timer_get_time();
+                ESP_LOGI(UART_TAG, "Processing app command type=%u packet=%u",
+                         (unsigned)command.type, (unsigned)command.packet_type);
                 // printf("Received app command: type=%d request_id=%lu table=%s version=%s\n",
                 //        command.type, 
                 //        (unsigned long)command.request_id,
@@ -483,7 +559,7 @@ void vUARTDataProcessingTask(void *pvParameters){
                     // for (size_t i = 0; i < ((total_length)+6); i++) {
                     // 	printf("0x%02X,\n",TXB[i]);
                     // }
-                    elapsed_us = esp_timer_get_time() - start;
+                    elapsed_us = esp_timer_get_time() - command_start;
                     ESP_LOGI("", "Function took %lld us", (long long)elapsed_us);
 
                 }
@@ -540,34 +616,57 @@ void vUARTDataProcessingTask(void *pvParameters){
                     }
                 }
                 else if(command.packet_type == APP_COMMAND_LOG_REQUEST){
-                        size_t requested_offset = log_download_offset;
+                        if (command.log_file_number > 9999U) {
+                            reject_log_request(&command,
+                                               "Log file number exceeds the four-digit protocol field");
+                            continue;
+                        }
+                        if (!log_download_file_selected ||
+                            log_download_file_number != command.log_file_number) {
+                            log_download_file_number = command.log_file_number;
+                            log_download_offset = 0;
+                            log_last_chunk_size = 0;
+                            log_download_file_selected = true;
+                        }
+
+                        size_t requested_offset = 0;
                         if (command.ACKNACK == 0x01) {
-                            requested_offset += log_last_chunk_size;
+                            requested_offset =
+                                log_download_offset + log_last_chunk_size;
                         }
 
                         char log_file_path[40];
-                        if (sd_log_get_current_file_path(log_file_path,
-                                                         sizeof(log_file_path)) != ESP_OK) {
-                            ESP_LOGE(UART_TAG, "Failed to build current log file path");
+                        ESP_LOGI("", "\nFILE Number : %lu\n", command.log_file_number);
+                        if (sd_log_get_file_path(command.log_file_number,
+                                                 log_file_path,
+                                                 sizeof(log_file_path)) != ESP_OK) {
+                            reject_log_request(&command,
+                                               "Failed to build log file path");
                             continue;
                         }
                         FILE *log_file = fopen(log_file_path, "rb");
                         if (log_file == NULL) {
-                            ESP_LOGE(UART_TAG, "Failed to open log file for reading: %s",
-                                     log_file_path);
+                            ESP_LOGE(UART_TAG,
+                                     "Failed to open log file for reading: %s (errno=%d)",
+                                     log_file_path, errno);
+                            reject_log_request(&command, "Log file open failed");
                             continue;
                         }
                         if (fseek(log_file, 0, SEEK_END) != 0) {
-                            ESP_LOGE(UART_TAG, "Failed to seek to end of log file");
                             fclose(log_file);
+                            reject_log_request(&command,
+                                               "Failed to seek to end of log file");
                             continue;
                         }
                         long log_file_size = ftell(log_file);
                         if (log_file_size < 0) {
-                            ESP_LOGE(UART_TAG, "Failed to get log file size");
                             fclose(log_file);
+                            reject_log_request(&command,
+                                               "Failed to get log file size");
                             continue;
                         }
+                        ESP_LOGI(UART_TAG, "Opened log file %s (%ld bytes)",
+                                 log_file_path, log_file_size);
                         if (requested_offset > (size_t)log_file_size) {
                             requested_offset = (size_t)log_file_size;
                         }
@@ -575,32 +674,33 @@ void vUARTDataProcessingTask(void *pvParameters){
                         size_t packet_capacity =
                             (sizeof(LOG_PACKET_BUF) < SERVER_PACKET_MAX_SIZE)
                                 ? sizeof(LOG_PACKET_BUF) : SERVER_PACKET_MAX_SIZE;
-                        if (packet_capacity < 34) {
-                            ESP_LOGE(UART_TAG, "Log response packet buffer is too small");
+                        if (packet_capacity < 36) {
                             fclose(log_file);
+                            reject_log_request(&command,
+                                               "Log response packet buffer is too small");
                             continue;
                         }
                         size_t log_packet_size = (size_t)log_file_size - requested_offset;
-                        size_t max_payload_size = packet_capacity - 34;
+                        size_t max_payload_size = packet_capacity - 36;
                         if (log_packet_size > max_payload_size) {
                             log_packet_size = max_payload_size;
                         }
 
                         if (fseek(log_file, (long)requested_offset, SEEK_SET) != 0) {
-                            ESP_LOGE(UART_TAG, "Failed to seek to log file offset %zu",
-                                     requested_offset);
                             fclose(log_file);
+                            reject_log_request(&command,
+                                               "Failed to seek to requested log offset");
                             continue;
                         }
 
                         memset(LOG_PACKET_BUF, 0x00, sizeof(LOG_PACKET_BUF));       
                         size_t log_bytes_read =
-                            fread(&LOG_PACKET_BUF[30], 1, log_packet_size, log_file);
+                            fread(&LOG_PACKET_BUF[32], 1, log_packet_size, log_file);
                         bool log_read_error = ferror(log_file) != 0;
                         fclose(log_file);
                         if (log_read_error) {
-                            ESP_LOGE(UART_TAG, "Failed to read log file at offset %zu",
-                                     requested_offset);
+                            reject_log_request(&command,
+                                               "Failed to read requested log data");
                             continue;
                         }
                         log_packet_size = log_bytes_read;
@@ -612,20 +712,25 @@ void vUARTDataProcessingTask(void *pvParameters){
                         }
                         putByte(&LOG_PACKET_BUF[18], (uint8_t)APP); // Destination
                         putByte(&LOG_PACKET_BUF[20], (uint8_t)ESP32); // Source
-                        putByte(&LOG_PACKET_BUF[22], (uint8_t)LOG_Packet_TYPE); // Packet Type
-                        putByte(&LOG_PACKET_BUF[24], (uint8_t)3); // Table Number
-                        putByte(&LOG_PACKET_BUF[26], (uint8_t)(log_packet_size >> 8) & 0xFF);
-                        putByte(&LOG_PACKET_BUF[28], (uint8_t)(log_packet_size & 0xFF));
+                        putByte(&LOG_PACKET_BUF[22], (uint8_t)APP_COMMAND_LOG_REQUEST); // Packet Type
+                        LOG_PACKET_BUF[24] = (uint8_t)('0' + command.log_file_number / 1000U);
+                        LOG_PACKET_BUF[25] = (uint8_t)('0' + (command.log_file_number / 100U) % 10U);
+                        LOG_PACKET_BUF[26] = (uint8_t)('0' + (command.log_file_number / 10U) % 10U);
+                        LOG_PACKET_BUF[27] = (uint8_t)('0' + command.log_file_number % 10U);
+                        // putByte(&LOG_PACKET_BUF[24], (uint8_t)(log_download_file_number >> 8) & 0xFF); // Table Number
+                        // putByte(&LOG_PACKET_BUF[26], (uint8_t)(log_download_file_number & 0xFF));
+                        putByte(&LOG_PACKET_BUF[28], (uint8_t)(log_packet_size >> 8) & 0xFF);
+                        putByte(&LOG_PACKET_BUF[30], (uint8_t)(log_packet_size & 0xFF));
                         CRC = 0xFFFF;
-                        for (size_t i = 0; i < (log_packet_size + 30); i++) {
+                        for (size_t i = 0; i < (log_packet_size + 32); i++) {
                             CRC = FIND_CRC(CRC, LOG_PACKET_BUF[i]);
                         }
-                        putByte(&LOG_PACKET_BUF[(log_packet_size + 30)],
-                                (uint8_t)((CRC >> 8) & 0xFF));
                         putByte(&LOG_PACKET_BUF[(log_packet_size + 32)],
+                                (uint8_t)((CRC >> 8) & 0xFF));
+                        putByte(&LOG_PACKET_BUF[(log_packet_size + 34)],
                                 (uint8_t)(CRC & 0xFF));
                         server_packet_t log_packet = {0};
-                        log_packet.length = log_packet_size + 34;
+                        log_packet.length = log_packet_size + 36;
                         memcpy(log_packet.data, LOG_PACKET_BUF, log_packet.length);
                         app_response_t response = {0};
                         response.request_id = command.request_id;
@@ -646,14 +751,6 @@ void vUARTDataProcessingTask(void *pvParameters){
                     }
                 }
 		    }
-            else{
-                elapsed_us = esp_timer_get_time() - start;
-                ESP_LOGI("", "Function took %lld us", (long long)elapsed_us);
-                printf("No command in the queue\n");
-            }
-        } else {
-            flush_sd_log_buffer_after_timeout();
-            continue;
         }
         vTaskDelay(pdMS_TO_TICKS(5)); 
     }    
@@ -673,13 +770,7 @@ void init_uart_gdma(void){
     ESP_ERROR_CHECK(uart_set_rx_timeout(UART_PORT, 100));
     ESP_ERROR_CHECK(uart_set_pin(UART_PORT, TX_PIN, RX_PIN, -1, -1));
 
-    // Create Synchronization Primitives for UART Pipeline
-    xBufferSem = xSemaphoreCreateBinary();
-    if (xBufferSem == NULL) {
-        ESP_LOGE(UART_TAG, "Failed to create binary semaphore.");
-        return;
-    }
-
+    // Create synchronization primitives for the SD log pipeline.
     sd_buf_a_free_sem = xSemaphoreCreateBinary();
     sd_buf_b_free_sem = xSemaphoreCreateBinary();
     if (sd_buf_a_free_sem == NULL || sd_buf_b_free_sem == NULL ||
@@ -706,7 +797,11 @@ void init_uart_gdma(void){
     };
     ESP_ERROR_CHECK(uhci_register_event_callbacks(uhci_ctrl, &cbs, NULL));
 
-    xTaskCreate(vUARTDataProcessingTask, "UART_Processor", 4096, NULL, 6, NULL);
+    if (xTaskCreate(vUARTDataProcessingTask, "UART_Processor", 4096, NULL, 6,
+                    &uart_data_task_handle) != pdPASS) {
+        ESP_LOGE(UART_TAG, "Failed to create UART processing task");
+        return;
+    }
     ESP_LOGI(UART_TAG, "UART GDMA Pipeline Configured Successfully.");
 
     // Fire initial hardware reception using first ping buffer

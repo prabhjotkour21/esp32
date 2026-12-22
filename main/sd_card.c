@@ -30,12 +30,17 @@ static esp_err_t queue_firmware_write_response(esp_err_t write_result);
 
 esp_err_t sd_log_get_current_file_path(char *path, size_t path_size)
 {
+    return sd_log_get_file_path(FILE_NUMBER, path, path_size);
+}
+
+esp_err_t sd_log_get_file_path(uint16_t file_number, char *path, size_t path_size)
+{
     if (path == NULL || path_size == 0) {
         return ESP_ERR_INVALID_ARG;
     }
 
     int written = snprintf(path, path_size, MOUNT_POINT "/log_data_%05u.bin",
-                           (unsigned)FILE_NUMBER);
+                           (unsigned)file_number);
     if (written < 0 || (size_t)written >= path_size) {
         return ESP_ERR_INVALID_SIZE;
     }

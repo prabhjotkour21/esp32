@@ -186,6 +186,8 @@ bool queue_server_packet(const uint8_t *data, size_t length);
 #define SERVER_PACKET_MAX_SIZE 1024
 #define SERVER_PACKET_QUEUE_LENGTH 5
 #define APP_COMMAND_QUEUE_LENGTH 5
+#define UART_RX_NOTIFICATION      (1U << 0)
+#define UART_COMMAND_NOTIFICATION (1U << 1)
 #define DEVICE_ID "ESP32_0001"
 
 typedef struct {
@@ -205,8 +207,9 @@ typedef struct {
     uint32_t request_id;
 	uint8_t packet_type;
 	uint8_t ACKNACK;
-    char version[17];
-    char table_number[3];
+	uint16_t log_file_number;
+	char version[17];
+    char table_number[5];
 	uint32_t timestamp;
 } app_command_t;
 
@@ -220,6 +223,7 @@ extern volatile size_t total_length;
 extern QueueHandle_t s_server_packet_queue;
 extern QueueHandle_t s_app_command_queue;
 extern QueueHandle_t s_app_response_queue;
+extern TaskHandle_t uart_data_task_handle;
 extern bool Send_Data_APP;
 
 #define VALID_PACKET               1

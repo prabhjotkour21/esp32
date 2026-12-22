@@ -22,7 +22,7 @@
 #define SD_LOG_BUF_B_NOTIFICATION  2U
 #define SD_FIRMWARE_NOTIFICATION   4U
 #define FIRMWARE_WRITE_COMPLETE_NOTIFICATION 1U
-#define SD_LOG_RECORDS_PER_FILE   40000U
+#define SD_LOG_RECORDS_PER_FILE   512U
 
 typedef struct {
     char version[PRODUCT_VERSION_SIZE + 1];
@@ -48,6 +48,7 @@ esp_err_t WriteFirmwareFileToSDCard(void);
 esp_err_t context_load(uint16_t *file_number, uint32_t *count);
 esp_err_t context_save(uint16_t file_number, uint32_t count);
 esp_err_t sd_log_get_current_file_path(char *path, size_t path_size);
+esp_err_t sd_log_get_file_path(uint16_t file_number, char *path, size_t path_size);
 
 
 #endif // MAIN_SD_CARD_H

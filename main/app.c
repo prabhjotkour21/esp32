@@ -19,6 +19,15 @@ char s_device_id[32];                                // Persistent identity sent
 uint32_t s_next_request_id;                           // ID assigned to each generated app command.
 TaskHandle_t app_command_processor_task_handle;
 
+static void notify_uart_task_command_ready(void)
+{
+    if (uart_data_task_handle != NULL &&
+        xTaskNotify(uart_data_task_handle, UART_COMMAND_NOTIFICATION,
+                    eSetBits) != pdPASS) {
+        ESP_LOGE(TAG, "Could not notify UART task about queued command");
+    }
+}
+
 
 
 // Load the device ID from NVS, or persist the default ID on first boot.
@@ -94,11 +103,17 @@ void app_command_processor_task(void *arg)
         uint8_t Destination = (uint8_t)strtol((char[]){incoming_packet.data[18], incoming_packet.data[19], '\0'}, NULL, 16);
         uint8_t Source = (uint8_t)strtol((char[]){incoming_packet.data[20], incoming_packet.data[21], '\0'}, NULL, 16);
         uint8_t PacketType = (uint8_t)strtol((char[]){incoming_packet.data[22], incoming_packet.data[23], '\0'}, NULL, 16);
-        uint8_t Table_NO = (uint8_t)strtol((char[]){incoming_packet.data[24], incoming_packet.data[25], '\0'}, NULL, 16);
-        uint8_t ACKNACK = (uint8_t)strtol((char[]){incoming_packet.data[30], incoming_packet.data[31], '\0'}, NULL, 16);
+        uint16_t Table_NO = ((uint16_t)getByte(&incoming_packet.data[24]) << 8) | getByte(&incoming_packet.data[26]);
+        uint8_t ACKNACK = 0;
+        if (PacketType != 2 && incoming_packet.length >= 32) {
+            ACKNACK = (uint8_t)strtol(
+                (char[]){incoming_packet.data[30], incoming_packet.data[31], '\0'},
+                NULL, 16);
+        }
         if ((memcmp(PRODUCT_VERSION, received_version, PRODUCT_VERSION_SIZE) == 0)||(PacketType == Firmware_Packet_TYPE)) { // Process only packets for this product version.
             ESP_LOGI(TAG, "Product version matched");
-            ESP_LOGI(TAG, "Destination: %02X, Source: %02X, Packet Type: %02X, Table NO: %02X", Destination, Source, PacketType, Table_NO); // Log decoded header fields.
+            ESP_LOGI(TAG, "Destination: %02X, Source: %02X, Packet Type: %02X, Table NO: %04X",
+                     Destination, Source, PacketType, (unsigned)Table_NO);
 
             if (PacketType == 1) { // Type 1 represents a display request in this protocol.
                 // Translate this wire-protocol request into the command format
@@ -124,12 +139,13 @@ void app_command_processor_task(void *arg)
                          received_version[2], received_version[3],
                          received_version[4], received_version[5],
                          received_version[6], received_version[7]);
-                snprintf(command.table_number, sizeof(command.table_number), // Format the table number as a two-character hex value.
-                         "%02X", Table_NO);
+                snprintf(command.table_number, sizeof(command.table_number),
+                         "%04X", (unsigned)Table_NO);
                 printf("Sending command queue");
                 if (xQueueSend(s_app_command_queue, &command, 0) != pdTRUE) { // Use a non-blocking enqueue so this task stays responsive.
                     ESP_LOGE(TAG, "Could not queue app command");
                 } else { // A different version means the packet is not for this firmware.
+                    notify_uart_task_command_ready();
                     ESP_LOGI(TAG, "App command queued successfully: req=%lu, table=%s",
                              (unsigned long)command.request_id,
                              command.table_number);
@@ -137,20 +153,31 @@ void app_command_processor_task(void *arg)
             }
             else if(PacketType == 2){
                 // Handle LOG packet type
+                if (incoming_packet.length < P_HEADER_SIZE + 4) {
+                    ESP_LOGW(TAG, "Dropping undersized LOG request (%zu bytes)",
+                             incoming_packet.length);
+                    continue;
+                }
+                uint16_t requested_file_number = (uint16_t)strtoul((char[]){incoming_packet.data[24], incoming_packet.data[25],incoming_packet.data[26],
+                    incoming_packet.data[27], '\0'},NULL, 10);
+                // uint16_t requested_file_number = ((uint16_t)getByte(&incoming_packet.data[24]) << 8) | getByte(&incoming_packet.data[26]);
+                ESP_LOGI(TAG, "File Number : %lu\n", requested_file_number);
+
+                uint8_t log_acknack = getByte(&incoming_packet.data[32]);
 
                 app_command_t log_command = {
                     .type = APP_COMMAND_LOG_REQUEST,
                     .packet_type = PacketType,
                     .request_id = s_next_request_id++,
+                    .log_file_number = requested_file_number,
                     .version = {0},
                     .table_number = {0},
                     .ACKNACK = 0,
                 };
 
-                if((ACKNACK == 0x00)||(ACKNACK != 0x01)){
-                    log_command.ACKNACK = 0x00;
-                }else if(ACKNACK == 0x01)
+                if (log_acknack == 0x01) {
                     log_command.ACKNACK = 0x01;
+                }
 
                 snprintf(log_command.version, sizeof(log_command.version),
                          "%02X%02X%02X%02X%02X%02X%02X%02X",
@@ -158,15 +185,14 @@ void app_command_processor_task(void *arg)
                          received_version[2], received_version[3],
                          received_version[4], received_version[5],
                          received_version[6], received_version[7]);
-                snprintf(log_command.table_number, sizeof(log_command.table_number),
-                         "%02X", Table_NO);
-
                 if (xQueueSend(s_app_command_queue, &log_command, 0) != pdTRUE) {
                     ESP_LOGE(TAG, "Could not queue LOG app command");
                 } else {
-                    ESP_LOGI(TAG, "LOG App command queued successfully: req=%lu, table=%s",
+                    notify_uart_task_command_ready();
+                    ESP_LOGI(TAG, "LOG App command queued successfully: req=%lu, file=%u, ACK=%u",
                              (unsigned long)log_command.request_id,
-                             log_command.table_number);
+                             (unsigned)log_command.log_file_number,
+                             (unsigned)log_command.ACKNACK);
                 }
             }
             else if(PacketType == 3){
@@ -237,6 +263,7 @@ void app_command_processor_task(void *arg)
                     printf("Timestamp command could not be queued\n");
                 }
                 else{
+                    notify_uart_task_command_ready();
                     printf("Timestamp command queued successfully\n");
                 }
 
